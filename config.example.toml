@@ -1,0 +1,120 @@
+# ---------------------------------------------------------------------------
+# uwlsub example configuration
+# ---------------------------------------------------------------------------
+[paths]
+workdir    = "/scratch/myproj/uwl_search"          # DB, logs, converted data, candidates
+data_dirs  = ["/data/uwl/P999/2026-11-01"]          # searched recursively for file_glob
+file_glob  = "*.sf"
+# db             = "/scratch/myproj/uwl_search/search.sqlite"   # default: <workdir>/search.sqlite
+# converted_dir  = "<workdir>/converted"
+# candidates_dir = "<workdir>/candidates"
+# log_dir        = "<workdir>/logs"
+
+[db]
+journal_mode = "DELETE"     # keep DELETE on NFS/Lustre; "WAL" only on a local disk
+timeout_sec  = 120
+
+[scan]
+recursive          = true
+min_age_sec        = 60      # skip files modified in the last minute (still being written)
+adjacency_tol_sec  = 2.0     # file i+1 must start within this of the end of file i
+include_singletons = false   # also search files that have no adjacent neighbour
+
+# ---------------------------------------------------------------------------
+# Containers: digifil and TransientX live in separate images
+# runtime = "apptainer" | "singularity" | "none"
+# Data dirs, workdir, converted/candidate dirs are bound automatically.
+# ---------------------------------------------------------------------------
+[containers]
+runtime = "apptainer"
+
+[containers.digifil]
+image = "/containers/dspsr.sif"
+binds = []                   # extra binds, e.g. ["/fred:/fred"]
+
+[containers.transientx]
+image = "/containers/transientx.sif"
+nv    = true                 # --nv : give the container access to the GPU
+binds = []
+
+# ---------------------------------------------------------------------------
+# Slurm. Keys directly under [slurm] are defaults; [slurm.convert] and
+# [slurm.search] override them per stage.
+# ---------------------------------------------------------------------------
+[slurm]
+account       = "myaccount"
+partition     = "cpu"
+sbatch        = "sbatch"
+sacct         = "sacct"
+python        = "python3"    # python used on the compute node to run the worker
+modules       = ["apptainer", "python/3.11"]
+setup_lines   = []           # extra shell lines, e.g. ["source ~/venv/bin/activate"]
+max_array_size = 1000        # must be <= cluster MaxArraySize
+# mail_user = "me@example.edu"
+# mail_type = "FAIL"
+
+[slurm.convert]
+time        = "02:00:00"
+mem         = "48G"
+cpus        = 8
+array_limit = 20             # max simultaneously running array tasks
+
+[slurm.search]
+partition   = "gpu"
+time        = "04:00:00"
+mem         = "32G"
+cpus        = 4
+gres        = "gpu:1"
+array_limit = 8
+# extra_sbatch = ["--exclude=gpu-node01"]
+
+# ---------------------------------------------------------------------------
+# Convert: digifil on [file_i, file_i+1] -> one full-band filterbank, which is
+# then cut into the subbands below. Placeholders: {inputs} (expands to the two
+# files), {output}, {threads}, {tag}.
+# ---------------------------------------------------------------------------
+[convert]
+keep_fullband = false
+[convert.digifil]
+cmd  = "digifil"
+args = ["-b", "8", "-threads", "{threads}", "-o", "{output}", "{inputs}"]
+# add e.g. "-t", "4" (time scrunch) or "-F", "...:D" for channel changes; check `digifil -h`
+
+# ---------------------------------------------------------------------------
+# Subbands. Use either or both of:
+#
+# (a) Automatic N-way splits. For every N, the band (all channels of the
+#     converted filterbank) is cut into N equal subbands  nN_k0 .. nN_k(N-1)
+#     and, if shifted = true and N > 1, ALSO into N-1 subbands shifted by half
+#     a subband  nN_h0 .. nN_h(N-2)  so signals at a normal-subband edge are
+#     still centred in a shifted one. N=1 is the full band.
+#     UWL has 3328 channels = 2^8 x 13, so 52,26,13,8,4,2,1 all divide evenly
+#     (other N work too; edges are rounded).
+#     Total per window with the list below: 205 subbands = 205 search tasks!
+# ---------------------------------------------------------------------------
+[subband_splits]
+n       = [52, 26, 13, 8, 4, 2, 1]
+shifted = true
+# per-N extra search args (appended to [search].args; strings as keys):
+# [subband_splits.search_args]
+# "52" = ["--ndm", "500"]
+
+# (b) Explicit frequency ranges in MHz (UWL spans 704-4032), optional:
+# [[subbands]]
+# name = "L-low"
+# fmin = 704
+# fmax = 1024
+# search_args = []          # optional, per-subband
+
+# ---------------------------------------------------------------------------
+# Search. Placeholders: {input} {outdir} {prefix} {threads} {tag} {subband}
+# {nchans} {fmin} {fmax} (the last three are read from the subband file).  !! The flags below are ILLUSTRATIVE - check
+# `transientx_fil --help` for the options in your version and set them here.
+# ---------------------------------------------------------------------------
+[search]
+cmd  = "transientx_fil"
+args = ["-v", "-t", "{threads}", "-o", "{outdir}/{prefix}", "-f", "{input}"]
+delete_input_after = false   # remove the subband .fil once its search succeeded
+
+[retry]
+max_attempts = 3
