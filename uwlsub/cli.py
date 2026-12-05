@@ -144,7 +144,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="command", required=True)
 
     sub.add_parser("scan", help="index new PSRFITS files, build batches and tasks").set_defaults(f=cmd_scan)
-    sub.add_parser("plan", help="create missing batches/tasks (after config changes)").set_defaults(f=cmd_plan)
+    sub.add_parser("plan", help="create missing batches/tasks (after config changes) [NOT TESTED]").set_defaults(f=cmd_plan)
 
     p = sub.add_parser("submit", help="submit pending tasks to Slurm")
     p.add_argument("--stage", choices=[*STAGES, "all"], default="all")
@@ -152,7 +152,7 @@ def main(argv=None):
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(f=cmd_submit)
 
-    p = sub.add_parser("watch", help="keep syncing/retrying/submitting until everything is done")
+    p = sub.add_parser("watch", help="keep syncing/retrying/submitting until everything is done [NOT TESTED]")
     p.add_argument("--interval", type=int, default=300)
     p.add_argument("--max-tasks", type=int)
     p.set_defaults(f=cmd_watch)
@@ -162,7 +162,7 @@ def main(argv=None):
     p.add_argument("--by-subband", action="store_true", help="one line per subband")
     p.set_defaults(f=cmd_status)
 
-    sub.add_parser("sync", help="mark tasks failed if Slurm reports their job died").set_defaults(f=cmd_sync)
+    sub.add_parser("sync", help="mark tasks failed if Slurm reports their job died [NOT TESTED]").set_defaults(f=cmd_sync)
 
     p = sub.add_parser("retry", help="failed -> pending (respecting max attempts)")
     p.add_argument("--stage", choices=STAGES)
@@ -175,9 +175,9 @@ def main(argv=None):
     p.add_argument("--batch", help="batch tag")
     p.set_defaults(f=cmd_reset)
 
-    sub.add_parser("cleanup", help="close finished batches and delete converted files nobody needs").set_defaults(f=cmd_cleanup)
+    sub.add_parser("cleanup", help="close finished batches and delete converted files nobody needs [NOT TESTED]").set_defaults(f=cmd_cleanup)
 
-    sub.add_parser("batches", help="list batches and their state").set_defaults(f=cmd_batches)
+    sub.add_parser("batches", help="list batches and their state [NOT TESTED]").set_defaults(f=cmd_batches)
 
     p = sub.add_parser("worker", help="(internal) run one task from a Slurm array job")
     p.add_argument("--list", required=True)
