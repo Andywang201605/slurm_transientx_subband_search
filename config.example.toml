@@ -21,6 +21,50 @@ adjacency_tol_sec  = 2.0     # file i+1 must start within this of the end of fil
 include_singletons = true   # also search files that have no adjacent neighbour
 
 # ---------------------------------------------------------------------------
+# Batching. Each input file is converted ONCE into per-subband filterbanks. TransientX
+# then searches `files_per_batch` consecutive files together; consecutive batches share
+# `overlap_files` files so nothing straddling a batch edge is missed. With 4 and 1:
+#     batch 0: f0 f1 f2 f3           (convert 4, search, delete f0-f2)
+#     batch 1:          f3 f4 f5 f6  (convert 3 new, search, delete f3-f5)
+#     batch 2:                   f6 f7 f8 ...  until the end (last batch may be shorter)
+# Files are only chained when they are time-adjacent ([scan] adjacency_tol_sec).
+# ---------------------------------------------------------------------------
+[batching]
+files_per_batch = 4
+overlap_files   = 1
+flush_partial   = true      # also search a short final batch at the end of an observation
+
+# ---------------------------------------------------------------------------
+# Scheduling: how many batches may be "active" (converting or being searched) at once.
+# 1 = strictly: convert -> search -> delete -> next batch. 2 lets the next batch convert
+# while the previous one is still being searched (needs more disk). A batch ends when all
+# its searches are done (or have used up their retries). With cleanup_converted, every
+# converted file that no unfinished batch needs any more is then deleted (the shared
+# overlap file is kept for the next batch). The worker that finishes the last search does
+# this itself; `uwlsub watch` keeps releasing new batches.
+# ---------------------------------------------------------------------------
+[scheduling]
+max_active_batches = 1
+cleanup_converted  = true
+
+# ---------------------------------------------------------------------------
+# DM trials - either explicit values ...
+# ---------------------------------------------------------------------------
+[dm]
+dms = 0.0        # first DM
+ddm = 0.5        # DM step
+ndm = 2000       # number of trials  (max DM = dms + ddm*ndm = 1000)
+# ... or a DDplan table (DDplan.py output rows: lowDM highDM dDM downsamp dsubDM #DMs ...;
+# a plain "lowDM highDM dDM [downsamp]" list also works). Each row becomes one TransientX
+# run per subband. The path may contain {subband} and {n} to use a different plan per subband:
+# ddplan_file = "/path/to/ddplan_{n}.txt"
+#
+# Overrides, most specific wins:  subband's own `dm = {...}`  >  [dm.by_n]  >  [dm]
+# [dm.by_n]
+# "52" = { dms = 0, ddm = 0.2, ndm = 1000 }
+# "1"  = { ddplan_file = "/path/to/ddplan_fullband.txt" }
+
+# ---------------------------------------------------------------------------
 # Containers: digifil and TransientX live in separate images
 # runtime = "apptainer" | "singularity" | "none"
 # Data dirs, workdir, converted/candidate dirs are bound automatically.
@@ -73,9 +117,8 @@ array_limit = 20
 # extra_sbatch = ["--exclude=gpu-node01"]
 
 # ---------------------------------------------------------------------------
-# Convert: digifil on [file_i, file_i+1] -> one full-band filterbank, which is
-# then cut into the subbands below. Placeholders: {inputs} (expands to the two
-# files), {output}, {threads}, {tag}.
+# Convert: digifil on ONE input file -> full-band filterbank, which is then cut into
+# the subbands below (single pass). Placeholders: {inputs} (the file), {output}, {threads}, {tag}.
 # ---------------------------------------------------------------------------
 [convert]
 keep_fullband = false
@@ -111,14 +154,22 @@ shifted = true
 # search_args = []          # optional, per-subband
 
 # ---------------------------------------------------------------------------
-# Search. Placeholders: {input} {outdir} {prefix} {threads} {tag} {subband}
-# {nchans} {fmin} {fmax} (the last three are read from the subband file).  !! The flags below are ILLUSTRATIVE - check
-# `transientx_fil --help` for the options in your version and set them here.
+# Search: one TransientX run per (batch, subband, DM step) on the batch's consecutive
+# subband filterbanks. Placeholders:
+#   {inputs}      -> the batch's filterbanks as separate arguments (use exactly "{inputs}")
+#   {inputs_csv}  comma-joined list      {listfile}  text file with one path per line
+#   {input} first file   {nfiles}   {outdir} {prefix} {threads} {tag} {subband}
+#   {nchans} {fmin} {fmax}   (read from the subband file)
+#   {dms} {ddm} {ndm} {downsamp} {step}   (current DM step)   {dm_max}
+#   {t_total}    seconds in the batch      {t_overlap}  seconds shared with the previous batch
+# !! The flags below are ILLUSTRATIVE - check `transientx_fil --help` for how your version takes
+# several consecutive files (several values after -f, a list file, ...) and set it here.
 # ---------------------------------------------------------------------------
 [search]
 cmd  = "transientx_fil"
-args = ["-v", "-t", "{threads}", "-o", "{outdir}/{prefix}", "-f", "{input}"]
-delete_input_after = false   # remove the subband .fil once its search succeeded
+args = ["-v", "-t", "{threads}", "-o", "{outdir}/{prefix}", "-f", "{inputs}",
+        "--dms", "{dms}", "--ddm", "{ddm}", "--ndm", "{ndm}"]
+# all you can add ddplan to the above argument list
 
 [retry]
 max_attempts = 3

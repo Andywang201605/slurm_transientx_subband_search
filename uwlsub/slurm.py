@@ -6,6 +6,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from . import batching
 from .config import Config
 from .db import DB
 
@@ -50,8 +51,23 @@ def render_script(cfg: Config, stage: str, list_file: Path, n: int) -> str:
 
 def submit_stage(cfg: Config, db: DB, stage: str, max_tasks: int | None = None,
                  dry_run: bool = False) -> int:
-    """Submit pending tasks of one stage as one or more array jobs. Returns #tasks submitted."""
-    rows = db.submittable(stage, max_tasks)
+    """Submit pending tasks of one stage as one or more array jobs. Returns #tasks submitted.
+
+    For 'convert' this first releases waiting batches (up to [scheduling] max_active_batches
+    may be active at once); only the files of released batches are converted.
+    """
+    if stage == "convert":
+        released = batching.release_batches(cfg, db, dry_run)
+        if dry_run:
+            rows = db.pending_converts_of(released)[:max_tasks] if max_tasks else \
+                db.pending_converts_of(released)
+        else:
+            rows = db.submittable("convert", max_tasks)
+        if released:
+            print(f"[convert] {'would release' if dry_run else 'released'} batch(es) "
+                  f"{[db.get_batch(i)['tag'] for i in released]}")
+    else:
+        rows = db.submittable(stage, max_tasks)
     if not rows:
         return 0
     s = cfg.stage_slurm(stage)

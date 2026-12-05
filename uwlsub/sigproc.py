@@ -69,12 +69,18 @@ def _dtype(nbits: int):
         raise ValueError(f"nbits={nbits} not supported (use digifil -b 8)")
 
 
+def nsamples(path: str) -> int:
+    hdr, _, hsize = read_header(path)
+    return (os.path.getsize(path) - hsize) // (
+        np.dtype(_dtype(hdr["nbits"])).itemsize * hdr.get("nifs", 1) * hdr["nchans"])
+
+
 def extract_many(src: str, jobs: dict, chunk_samples: int = 1 << 14) -> None:
     """Cut several channel ranges out of `src` in ONE pass over the data.
 
     jobs: {dst_path: (i0, i1)} with channel indices [i0, i1). Each output gets a
-    corrected nchans/fch1. Files are written as dst+'.tmp' and renamed at the end.
-    A range covering the whole band is hard-linked/copied instead of rewritten.
+    corrected nchans/fch1. Written as dst+'.tmp' then renamed. A range covering the
+    whole band is hard-linked/copied instead of rewritten.
     """
     hdr, order, hsize = read_header(src)
     nch, nifs = hdr["nchans"], hdr.get("nifs", 1)

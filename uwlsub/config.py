@@ -44,9 +44,11 @@ DEFAULTS = {
     "search": {
         "cmd": "transientx_fil",
         "args": [],
-        "delete_input_after": False,
     },
     "subband_splits": {"n": [], "shifted": True},
+    "dm": {},
+    "batching": {"files_per_batch": 4, "overlap_files": 1, "flush_partial": True},
+    "scheduling": {"max_active_batches": 1, "cleanup_converted": True},
     "retry": {"max_attempts": 3},
 }
 
@@ -108,6 +110,16 @@ class Config:
     def joblist_dir(self) -> Path:
         return self.workdir / "joblists"
 
+    # ---- per-file / per-batch output locations ------------------------------
+    def file_dir(self, f) -> Path:
+        return self.converted_dir / f["source"] / f["utc_start"]
+
+    def subband_fil(self, f, sb: str) -> Path:
+        return self.file_dir(f) / f"{f['utc_start']}_{sb}.fil"
+
+    def search_dir(self, batch, sb: str) -> Path:
+        return self.cand_dir / batch["source"] / batch["tag"] / sb
+
     # ---- subbands --------------------------------------------------------
     @property
     def subbands(self) -> list[dict]:
@@ -136,11 +148,16 @@ class Config:
         c = self.d["containers"].get(tool, {})
         return {"runtime": self.d["containers"].get("runtime", "none"), **c}
 
+    def ensure_dirs(self) -> None:
+        """Create the directories we write to. Apptainer cannot bind a host path that
+        does not exist, so this must happen before any container command is built."""
+        for d in (self.workdir, self.converted_dir, self.cand_dir, self.log_dir, self.joblist_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
     def container_binds(self, tool: str) -> list[str]:
+        self.ensure_dirs()
         binds = list(self.container(tool).get("binds", []))
         for p in [*self.data_dirs, self.workdir, self.converted_dir, self.cand_dir]:
-            if not p.exists():
-                p.mkdir(parents=True, exist_ok=True)
             b = str(p)
             if b not in binds:
                 binds.append(b)
@@ -155,6 +172,15 @@ class Config:
         names = [sb["name"] for sb in sbs]
         if len(set(names)) != len(names):
             raise ValueError("subband names must be unique")
+        b = self.d["batching"]
+        if not (b["files_per_batch"] > b["overlap_files"] >= 0):
+            raise ValueError("[batching] need files_per_batch > overlap_files >= 0")
+        from . import dm
+        for sb in sbs:
+            try:
+                dm.steps_for(self.d, sb)
+            except (ValueError, OSError, KeyError) as e:
+                raise ValueError(f"DM setup for subband {sb['name']}: {e}")
         for sb in self.d.get("subbands", []):
             if "fmin" not in sb or "fmax" not in sb or sb["fmin"] >= sb["fmax"]:
                 raise ValueError(f"subband {sb.get('name')}: need fmin < fmax")

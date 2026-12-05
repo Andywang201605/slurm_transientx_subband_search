@@ -7,6 +7,8 @@ import socket
 import subprocess
 from pathlib import Path
 
+from . import batching
+from . import dm as dmmod
 from . import sigproc, subbands
 from .config import Config
 from .containers import wrap
@@ -21,22 +23,8 @@ def _on_sigterm(signum, frame):
     raise Terminated("received SIGTERM (time limit / scancel?)")
 
 
-# ---- paths -------------------------------------------------------------------
-def window_conv_dir(cfg: Config, win) -> Path:
-    return cfg.converted_dir / win["source"] / win["tag"]
-
-
-def subband_fil(cfg: Config, win, sb: str) -> Path:
-    return window_conv_dir(cfg, win) / f"{win['tag']}_{sb}.fil"
-
-
-def search_dir(cfg: Config, win, sb: str) -> Path:
-    return cfg.cand_dir / win["source"] / win["tag"] / sb
-
-
-# ---- helpers -----------------------------------------------------------------
 def _expand(args: list[str], **kw) -> list[str]:
-    """Format each arg with kw; an arg that is exactly '{inputs}' expands to a list."""
+    """Format each arg with kw; an arg that is exactly '{inputs}' expands to a list of args."""
     out = []
     for a in args:
         if a == "{inputs}":
@@ -46,9 +34,9 @@ def _expand(args: list[str], **kw) -> list[str]:
     return out
 
 
-def _run(cmd: list[str], log: Path, cwd: Path):
+def _run(cmd: list[str], log: Path, cwd: Path, append: bool = False):
     log.parent.mkdir(parents=True, exist_ok=True)
-    with open(log, "w") as f:
+    with open(log, "a" if append else "w") as f:
         f.write("$ " + " ".join(cmd) + "\n\n")
         f.flush()
         rc = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, cwd=cwd).returncode
@@ -56,58 +44,73 @@ def _run(cmd: list[str], log: Path, cwd: Path):
         raise RuntimeError(f"command exited with {rc}; see {log}")
 
 
-# ---- stage: convert ----------------------------------------------------------
+def _g(x) -> str:
+    return format(x, ".10g")
+
+
+# ---- stage: convert (one input file -> all subband filterbanks) --------------
 def run_convert(cfg: Config, db: DB, task) -> str:
-    win = db.get_window(task["window_id"])
-    inputs = db.window_files(win["id"])
-    outdir = window_conv_dir(cfg, win)
+    f = db.get_file(task["file_id"])
+    outdir = cfg.file_dir(f)
     outdir.mkdir(parents=True, exist_ok=True)
-    full = outdir / f"{win['tag']}_full.fil"
+    full = outdir / f"{f['utc_start']}_full.fil"
     threads = cfg.stage_slurm("convert").get("cpus", 1)
 
     dcfg = cfg.d["convert"]["digifil"]
-    args = _expand(dcfg["args"], inputs=inputs, output=str(full), threads=threads, tag=win["tag"])
+    args = _expand(list(dcfg["args"]), inputs=[f["path"]], output=str(full), threads=threads,
+                   tag=f["utc_start"])
     cmd = wrap(cfg, "digifil", [dcfg["cmd"], *args])
-    _run(cmd, cfg.log_dir / "convert" / f"{win['tag']}.log", outdir)
+    _run(cmd, cfg.log_dir / "convert" / f"{f['utc_start']}.log", outdir)
     if not full.exists() or full.stat().st_size == 0:
         raise RuntimeError(f"digifil produced no output ({full})")
 
     hdr, _, _ = sigproc.read_header(str(full))
     ranges = subbands.channel_ranges(cfg.subbands, hdr)
-    jobs = {str(subband_fil(cfg, win, name)): r for name, r in ranges.items()}
-    sigproc.extract_many(str(full), jobs)
-    made = list(ranges)
+    sigproc.extract_many(str(full), {str(cfg.subband_fil(f, n)): r for n, r in ranges.items()})
     if not cfg.d["convert"]["keep_fullband"]:
         full.unlink()
-    return f"{len(made)} subband files"
+    return f"{len(ranges)} subband files"
 
 
-# ---- stage: search -----------------------------------------------------------
+# ---- stage: search (one batch x one subband) ---------------------------------
 def run_search(cfg: Config, db: DB, task) -> str:
-    win = db.get_window(task["window_id"])
+    b = db.get_batch(task["batch_id"])
+    files = db.batch_files(b["id"])
     sb = cfg.subband(task["subband"])
-    fil = subband_fil(cfg, win, sb["name"])
-    if not fil.exists():
-        raise FileNotFoundError(f"{fil} missing - re-run the convert task for window {win['tag']}")
-    outdir = search_dir(cfg, win, sb["name"])
+    fils = [cfg.subband_fil(f, sb["name"]) for f in files]
+    missing = [str(p) for p in fils if not p.exists()]
+    if missing:
+        raise FileNotFoundError(f"converted file(s) missing: {missing[0]} (+{len(missing) - 1} more); "
+                                f"reset the batch with `uwlsub reset --batch {b['tag']}`")
+    outdir = cfg.search_dir(b, sb["name"])
     outdir.mkdir(parents=True, exist_ok=True)
 
     scfg = cfg.d["search"]
-    h, _, _ = sigproc.read_header(str(fil))       # true frequency coverage of this subband
+    steps = dmmod.steps_for(cfg.d, sb)
+    dmx = dmmod.dm_max(steps)
+    h, _, _ = sigproc.read_header(str(fils[0]))      # true frequency coverage of this subband
     fa, fb = h["fch1"], h["fch1"] + h["foff"] * (h["nchans"] - 1)
-    kw = dict(input=str(fil), outdir=str(outdir), prefix=f"{win['tag']}_{sb['name']}",
-              threads=cfg.stage_slurm("search").get("cpus", 1), tag=win["tag"],
-              subband=sb["name"], nchans=h["nchans"], fmin=min(fa, fb), fmax=max(fa, fb))
+    t_total = sum(sigproc.nsamples(str(p)) for p in fils) * h["tsamp"]
+    t_overlap = sum(f["tobs"] for f in files[:b["n_overlap"]])
     extra = list(sb.get("search_args", []))
     if "n" in sb:   # per-N overrides: [subband_splits.search_args] "52" = [...]
         extra += cfg.d["subband_splits"].get("search_args", {}).get(str(sb["n"]), [])
-    args = _expand(scfg["args"], **kw) + _expand(extra, **kw)
-    cmd = wrap(cfg, "transientx", [scfg["cmd"], *args])
-    _run(cmd, cfg.log_dir / "search" / f"{win['tag']}_{sb['name']}.log", outdir)
 
-    if scfg.get("delete_input_after"):
-        fil.unlink(missing_ok=True)
-    return f"output in {outdir}"
+    for k, st in enumerate(steps):
+        suffix = f"_s{k}" if len(steps) > 1 else ""
+        prefix = f"{b['tag']}_{sb['name']}{suffix}"
+        listfile = outdir / f"{prefix}.list"
+        listfile.write_text("\n".join(map(str, fils)) + "\n")
+        kw = dict(inputs=[str(p) for p in fils], inputs_csv=",".join(map(str, fils)),
+                  listfile=str(listfile), input=str(fils[0]), nfiles=len(fils),
+                  outdir=str(outdir), prefix=prefix, tag=b["tag"], subband=sb["name"],
+                  threads=cfg.stage_slurm("search").get("cpus", 1), nchans=h["nchans"],
+                  fmin=min(fa, fb), fmax=max(fa, fb), dms=_g(st["dms"]), ddm=_g(st["ddm"]),
+                  ndm=st["ndm"], downsamp=st["downsamp"], step=k, dm_max=_g(dmx),
+                  t_total=f"{t_total:.3f}", t_overlap=f"{t_overlap:.3f}")
+        cmd = wrap(cfg, "transientx", [scfg["cmd"], *_expand(list(scfg["args"]) + extra, **kw)])
+        _run(cmd, cfg.log_dir / "search" / f"{prefix}.log", outdir)
+    return f"{len(files)} files, {len(steps)} DM step(s), dm_max={_g(dmx)}; output in {outdir}"
 
 
 RUNNERS = {"convert": run_convert, "search": run_search}
@@ -127,12 +130,17 @@ def execute_task(cfg: Config, db: DB, task_id: int) -> int:
     if os.environ.get("SLURM_ARRAY_JOB_ID"):
         jobid = f"{os.environ['SLURM_ARRAY_JOB_ID']}_{os.environ.get('SLURM_ARRAY_TASK_ID', 0)}"
     db.mark_running(task_id, socket.gethostname(), jobid)
+    rc = 0
     try:
         msg = RUNNERS[task["stage"]](cfg, db, task)
-    except BaseException as e:  # noqa: BLE001  (we want SIGTERM etc. recorded too)
+        db.mark_done(task_id, msg)
+        print(f"task {task_id} done: {msg}")
+    except BaseException as e:  # noqa: BLE001  (record SIGTERM etc. too)
         db.mark_failed(task_id, f"{type(e).__name__}: {e}")
         print(f"task {task_id} FAILED: {e}")
-        return 1
-    db.mark_done(task_id, msg)
-    print(f"task {task_id} done: {msg}")
-    return 0
+        rc = 1
+    try:  # the last finishing task closes its batch and frees disk space right away
+        batching.finish_batches(cfg, db)
+    except Exception as e:  # noqa: BLE001
+        print(f"(finish_batches: {e})")
+    return rc

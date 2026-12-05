@@ -6,13 +6,13 @@ import sys
 import time
 from pathlib import Path
 
-from . import psrfits, slurm, stages
+from . import batching, psrfits, slurm, stages
 from .config import STAGES, Config
 from .db import DB
 
 
 def open_db(cfg: Config) -> DB:
-    cfg.workdir.mkdir(parents=True, exist_ok=True)
+    cfg.ensure_dirs()
     j = cfg.d["db"]
     return DB(cfg.db_path, j["journal_mode"], j["timeout_sec"])
 
@@ -45,45 +45,28 @@ def cmd_scan(cfg: Config, db: DB, args):
             db.add_file(info)
             new += 1
     print(f"scan: {new} new files, {skipped} skipped")
-    build_windows(cfg, db)
-
-
-def build_windows(cfg: Config, db: DB):
-    """Pair every file with its time-adjacent successor (sliding window, stride 1)."""
-    tol = cfg.d["scan"]["adjacency_tol_sec"]
-    files = db.files_sorted()
-
-    def adjacent(a, b):
-        return (a["source"] == b["source"] and a["nchan"] == b["nchan"]
-                and abs(a["fctr"] - b["fctr"]) < 1e-3 and abs(a["bw"] - b["bw"]) < 1e-3
-                and abs(b["t0_sec"] - (a["t0_sec"] + a["tobs"])) <= tol)
-
-    paired = set()
-    nwin = 0
-    for a, b in zip(files, files[1:]):
-        if adjacent(a, b):
-            db.add_window(a["utc_start"], a["source"], a["id"], b["id"])
-            paired.update((a["id"], b["id"]))
-            nwin += 1
-    if cfg.d["scan"]["include_singletons"]:
-        for f in files:
-            if f["id"] not in paired:
-                db.add_window(f["utc_start"], f["source"], f["id"], None)
-                nwin += 1
-    added = db.ensure_tasks([sb["name"] for sb in cfg.subbands])
-    print(f"windows: {nwin} total; {added} new tasks created")
+    batching.plan(cfg, db)
 
 
 def cmd_plan(cfg, db, args):
-    """Re-create tasks (e.g. after adding a subband to the config)."""
-    added = db.ensure_tasks([sb["name"] for sb in cfg.subbands])
-    print(f"{added} new tasks created")
+    """Create missing batches/tasks (e.g. after adding a subband or changing [batching])."""
+    batching.plan(cfg, db)
+
+
+def cmd_batches(cfg, db, args):
+    print(f"{'id':>4s} {'tag':18s} {'files':>5s} {'ovl':>3s} {'state':10s} {'searches':>9s}")
+    for b in db.batch_overview():
+        state = ("finished-" + b["outcome"]) if b["finished_at"] else ("active" if b["released_at"] else "waiting")
+        print(f"{b['id']:4d} {b['tag']:18s} {b['nfiles']:5d} {b['n_overlap']:3d} {state:10s} "
+              f"{b['ndone']:>4d}/{b['ntot']:<4d}")
 
 
 # ---- submit / watch ----------------------------------------------------------
 def cmd_submit(cfg, db, args):
     stages_ = STAGES if args.stage == "all" else (args.stage,)
     n = 0
+    if not args.dry_run:
+        batching.finish_batches(cfg, db)
     for st in stages_:
         n += slurm.submit_stage(cfg, db, st, args.max_tasks, args.dry_run)
     print(f"{n} tasks {'would be ' if args.dry_run else ''}submitted")
@@ -94,11 +77,10 @@ def cmd_watch(cfg, db, args):
     while True:
         slurm.sync(cfg, db)
         db.retry_failed(max_attempts=cfg.d["retry"]["max_attempts"])
+        batching.finish_batches(cfg, db)
         n = sum(slurm.submit_stage(cfg, db, st, args.max_tasks) for st in STAGES)
-        left = db.con.execute("SELECT count(*) FROM tasks WHERE status NOT IN ('done') AND "
-                              "NOT (status='failed' AND attempts>=?)",
-                              (cfg.d["retry"]["max_attempts"],)).fetchone()[0]
-        print(time.strftime("%H:%M:%S"), f"submitted {n}, unfinished {left}")
+        left = db.con.execute("SELECT count(*) FROM batches WHERE finished_at IS NULL").fetchone()[0]
+        print(time.strftime("%H:%M:%S"), f"submitted {n}, unfinished batches {left}")
         if left == 0:
             break
         time.sleep(args.interval)
@@ -107,15 +89,21 @@ def cmd_watch(cfg, db, args):
 # ---- status / retry / reset ----------------------------------------------------
 def cmd_status(cfg, db, args):
     nf = db.con.execute("SELECT count(*) FROM files").fetchone()[0]
-    nw = db.con.execute("SELECT count(*) FROM windows").fetchone()[0]
-    print(f"{nf} files, {nw} windows")
-    for r in db.summary():
+    mx = cfg.d["scheduling"]["max_active_batches"]
+    bs = {r[0]: r[1] for r in db.con.execute(
+        "SELECT CASE WHEN finished_at IS NOT NULL THEN 'finished-'||outcome "
+        "WHEN released_at IS NOT NULL THEN 'active' ELSE 'waiting' END, count(*) FROM batches GROUP BY 1")}
+    print(f"{nf} files; batches: " + (", ".join(f"{k} {v}" for k, v in sorted(bs.items())) or "none")
+          + f"  (max active {mx or 'unlimited'})")
+    for r in db.summary(args.by_subband):
         print(f"  {r['stage']:8s} {r['subband'] or '-':10s} {r['status']:10s} {r['n']}")
     if args.failed:
         print("\nfailed tasks:")
         for r in db.con.execute(
-                "SELECT t.id,w.tag,t.stage,t.subband,t.attempts,t.message FROM tasks t "
-                "JOIN windows w ON w.id=t.window_id WHERE t.status='failed' ORDER BY t.id LIMIT 50"):
+                "SELECT t.id,t.stage,t.subband,t.attempts,t.message,"
+                "COALESCE(b.tag, f.utc_start) AS tag FROM tasks t "
+                "LEFT JOIN batches b ON b.id=t.batch_id LEFT JOIN files f ON f.id=t.file_id "
+                "WHERE t.status='failed' ORDER BY t.id LIMIT 50"):
             print(f"  #{r['id']} {r['tag']} {r['stage']}/{r['subband']} "
                   f"(try {r['attempts']}): {r['message']}")
 
@@ -125,7 +113,11 @@ def cmd_retry(cfg, db, args):
 
 
 def cmd_reset(cfg, db, args):
-    print(f"{db.reset(args.stage, args.status, args.window)} tasks reset")
+    print(f"{db.reset(args.stage, args.status, args.batch)} tasks reset")
+
+
+def cmd_cleanup(cfg, db, args):
+    print(f"{batching.finish_batches(cfg, db)} batches closed")
 
 
 def cmd_sync(cfg, db, args):
@@ -151,8 +143,8 @@ def main(argv=None):
     ap.add_argument("--config", "-c", required=True)
     sub = ap.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("scan", help="index new PSRFITS files, build windows and tasks").set_defaults(f=cmd_scan)
-    sub.add_parser("plan", help="create missing tasks (after config changes)").set_defaults(f=cmd_plan)
+    sub.add_parser("scan", help="index new PSRFITS files, build batches and tasks").set_defaults(f=cmd_scan)
+    sub.add_parser("plan", help="create missing batches/tasks (after config changes)").set_defaults(f=cmd_plan)
 
     p = sub.add_parser("submit", help="submit pending tasks to Slurm")
     p.add_argument("--stage", choices=[*STAGES, "all"], default="all")
@@ -167,6 +159,7 @@ def main(argv=None):
 
     p = sub.add_parser("status")
     p.add_argument("--failed", action="store_true", help="list failed tasks with messages")
+    p.add_argument("--by-subband", action="store_true", help="one line per subband")
     p.set_defaults(f=cmd_status)
 
     sub.add_parser("sync", help="mark tasks failed if Slurm reports their job died").set_defaults(f=cmd_sync)
@@ -179,8 +172,12 @@ def main(argv=None):
     p = sub.add_parser("reset", help="force tasks back to pending")
     p.add_argument("--stage", choices=STAGES)
     p.add_argument("--status")
-    p.add_argument("--window", help="window tag")
+    p.add_argument("--batch", help="batch tag")
     p.set_defaults(f=cmd_reset)
+
+    sub.add_parser("cleanup", help="close finished batches and delete converted files nobody needs").set_defaults(f=cmd_cleanup)
+
+    sub.add_parser("batches", help="list batches and their state").set_defaults(f=cmd_batches)
 
     p = sub.add_parser("worker", help="(internal) run one task from a Slurm array job")
     p.add_argument("--list", required=True)
