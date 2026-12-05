@@ -139,6 +139,8 @@ class Config:
     def container_binds(self, tool: str) -> list[str]:
         binds = list(self.container(tool).get("binds", []))
         for p in [*self.data_dirs, self.workdir, self.converted_dir, self.cand_dir]:
+            if not p.exists():
+                p.mkdir(parents=True, exist_ok=True)
             b = str(p)
             if b not in binds:
                 binds.append(b)
