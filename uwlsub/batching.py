@@ -10,10 +10,13 @@ f0-f2 after batch 0; f3-f5 after batch 1; f6-f8 after batch 2).
 """
 from __future__ import annotations
 
+import logging
 import shutil
 
 from .config import Config
 from .db import DB
+
+log = logging.getLogger(__name__)
 
 
 def chains(cfg: Config, files) -> list[list]:
@@ -63,7 +66,7 @@ def plan(cfg: Config, db: DB) -> int:
             last = max(i for i, f in enumerate(chain) if f["id"] == members[-1]["id"])
             in_batch.update(m["id"] for m in members)
     added = db.ensure_tasks([sb["name"] for sb in cfg.subbands])
-    print(f"batches: {nnew} new; {added} new tasks")
+    log.info("batches: %d new; %d new tasks", nnew, added)
     return nnew
 
 
@@ -82,11 +85,15 @@ def finish_batches(cfg: Config, db: DB) -> int:
         if outcome is None or not db.claim_finish(b["id"], outcome):
             continue
         n += 1
+        cleaned = 0
         if outcome == "ok" and cfg.d["scheduling"]["cleanup_converted"]:
             for f in db.batch_files(b["id"]):
                 if not db.file_needed_elsewhere(f["id"], b["id"]):
                     _delete_file_outputs(cfg, f)
                     db.mark_cleaned(f["id"])
+                    cleaned += 1
+        (log.info if outcome == "ok" else log.warning)(
+            "batch %s finished: %s; %d converted file set(s) deleted", b["tag"], outcome, cleaned)
     return n
 
 
@@ -99,4 +106,7 @@ def release_batches(cfg: Config, db: DB, dry_run: bool = False) -> list[int]:
     if not dry_run:
         for bid in ids:
             db.release_batch(bid)
+        if ids:
+            log.info("released batch id(s) %s (active before: %d, limit %s)", ids, len(db.active_batches()) - len(ids),
+                     mx or "none")
     return ids

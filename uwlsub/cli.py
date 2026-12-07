@@ -3,13 +3,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 import time
 from pathlib import Path
 
-from . import batching, psrfits, slurm, stages
+from . import batching, logs, psrfits, slurm, stages
 from .config import STAGES, Config
 from .db import DB
+
+
+log = logging.getLogger(__name__)
 
 
 def open_db(cfg: Config) -> DB:
@@ -37,7 +41,7 @@ def cmd_scan(cfg: Config, db: DB, args):
             try:
                 info = psrfits.read_info(ap)
             except Exception as e:  # noqa: BLE001
-                print(f"skip {p}: {e}")
+                log.warning("skip %s: %s", p, e)
                 skipped += 1
                 continue
             if info["obs_mode"] and info["obs_mode"].upper() != "SEARCH":
@@ -45,7 +49,7 @@ def cmd_scan(cfg: Config, db: DB, args):
                 continue
             db.add_file(info)
             new += 1
-    print(f"scan: {new} new files, {skipped} skipped")
+    log.info("scan: %d new files, %d skipped", new, skipped)
     batching.plan(cfg, db)
 
 
@@ -82,7 +86,7 @@ def cmd_watch(cfg, db, args):
         batching.finish_batches(cfg, db)
         n = sum(slurm.submit_stage(cfg, db, st, args.max_tasks) for st in STAGES)
         left = db.con.execute("SELECT count(*) FROM batches WHERE finished_at IS NULL").fetchone()[0]
-        print(time.strftime("%H:%M:%S"), f"submitted {n}, unfinished batches {left}")
+        log.info("watch: submitted %d task(s), %d unfinished batch(es)", n, left)
         if left == 0:
             break
         time.sleep(args.interval)
@@ -140,7 +144,7 @@ def cmd_worker(cfg, args):
 def ingest(cfg, db) -> int:
     n = db.ingest_results(cfg.spool_dir) if cfg.d["db"]["spool"] else 0
     if n:
-        print(f"ingested {n} task result(s)")
+        log.info("ingested %d task result(s)", n)
     return n
 
 
@@ -159,6 +163,7 @@ def cmd_run(cfg, db, args):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="uwlsub")
     ap.add_argument("--config", "-c", required=True)
+    ap.add_argument("--verbose", "-v", action="store_true", help="debug-level logging")
     sub = ap.add_subparsers(dest="command", required=True)
 
     sub.add_parser("scan", help="index new PSRFITS files, build batches and tasks").set_defaults(f=cmd_scan)
@@ -210,6 +215,7 @@ def main(argv=None):
 
     args = ap.parse_args(argv)
     cfg = Config.load(args.config)
+    logs.setup(cfg, worker=(args.command == "worker"), verbose=args.verbose)
     if args.command == "worker":
         return cmd_worker(cfg, args)
     db = open_db(cfg)

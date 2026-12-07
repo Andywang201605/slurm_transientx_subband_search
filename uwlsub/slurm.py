@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import subprocess
 import time
@@ -10,6 +11,8 @@ from pathlib import Path
 from . import batching
 from .config import Config
 from .db import DB
+
+log = logging.getLogger(__name__)
 
 BAD_STATES = ("FAILED", "TIMEOUT", "OUT_OF_MEMORY", "CANCELLED", "NODE_FAIL", "BOOT_FAIL",
               "DEADLINE", "PREEMPTED")
@@ -64,9 +67,8 @@ def submit_stage(cfg: Config, db: DB, stage: str, max_tasks: int | None = None,
                 db.pending_converts_of(released)
         else:
             rows = db.submittable("convert", max_tasks)
-        if released:
-            print(f"[convert] {'would release' if dry_run else 'released'} batch(es) "
-                  f"{[db.get_batch(i)['tag'] for i in released]}")
+        if released and dry_run:
+            log.info("[convert] would release batch(es) %s", [db.get_batch(i)["tag"] for i in released])
     else:
         rows = db.submittable(stage, max_tasks)
     if not rows:
@@ -97,7 +99,7 @@ def submit_stage(cfg: Config, db: DB, stage: str, max_tasks: int | None = None,
             raise RuntimeError(f"sbatch failed: {out.stderr.strip()}")
         jobid = out.stdout.strip().split(";")[0]
         db.mark_submitted(((tid, f"{jobid}_{i}") for i, tid in enumerate(ids)), count_attempt=spool)
-        print(f"[{stage}] submitted array job {jobid}: {len(ids)} tasks")
+        log.info("[%s] submitted array job %s: %d task(s)", stage, jobid, len(ids))
         total += len(ids)
     return total
 
@@ -114,7 +116,7 @@ def sync(cfg: Config, db: DB) -> int:
     out = subprocess.run([sacct, "-X", "-n", "-P", "-o", "JobID,State", "-j", ",".join(base_ids)],
                          capture_output=True, text=True)
     if out.returncode != 0:
-        print(f"sacct failed: {out.stderr.strip()}")
+        log.warning("sacct failed: %s", out.stderr.strip())
         return 0
     state = {}
     for line in out.stdout.splitlines():

@@ -71,6 +71,10 @@ DEFAULTS = {
     "dm": {},
     "batching": {"files_per_batch": 4, "overlap_files": 1, "flush_partial": True},
     "scheduling": {"max_active_batches": 1, "cleanup_converted": True},
+    "logging": {
+        "level": "INFO",      # DEBUG adds per-output slicing details; `uwlsub -v ...` forces DEBUG
+        "file": True,         # coordinator commands also append to <log_dir>/uwlsub.log
+    },
     "retry": {"max_attempts": 3},
 }
 

@@ -1,10 +1,14 @@
 """Minimal SIGPROC filterbank header I/O and frequency-range (subband) extraction."""
 from __future__ import annotations
 
+import logging
 import os
 import struct
+import time
 
 import numpy as np
+
+log = logging.getLogger(__name__)
 
 _TYPES = {
     "telescope_id": "i", "machine_id": "i", "data_type": "i", "barycentric": "i",
@@ -82,11 +86,13 @@ def extract_many(src: str, jobs: dict, chunk_samples: int = 1 << 14) -> None:
     corrected nchans/fch1. Written as dst+'.tmp' then renamed. A range covering the
     whole band is hard-linked/copied instead of rewritten.
     """
+    t0 = time.monotonic()
     hdr, order, hsize = read_header(src)
     nch, nifs = hdr["nchans"], hdr.get("nifs", 1)
     dtype = _dtype(hdr["nbits"])
     nsamp = (os.path.getsize(src) - hsize) // (np.dtype(dtype).itemsize * nifs * nch)
     mm = np.memmap(src, dtype=dtype, mode="r", offset=hsize, shape=(nsamp, nifs, nch))
+    log.info("slicing %s: %d samples x %d chans -> %d output file(s)", os.path.basename(src), nsamp, nch, len(jobs))
 
     outs = []   # (dst, tmp, fileobj, i0, i1)
     try:
@@ -100,6 +106,7 @@ def extract_many(src: str, jobs: dict, chunk_samples: int = 1 << 14) -> None:
                 except OSError:
                     import shutil
                     shutil.copyfile(src, dst)
+                log.debug("%s: full band, linked/copied", os.path.basename(dst))
                 continue
             new = dict(hdr)
             new["nchans"] = i1 - i0
@@ -110,6 +117,7 @@ def extract_many(src: str, jobs: dict, chunk_samples: int = 1 << 14) -> None:
             f = open(tmp, "wb")
             write_header(f, new, order)
             outs.append((dst, tmp, f, i0, i1))
+            log.debug("%s: channels %d-%d, fch1 %.3f MHz", os.path.basename(dst), i0, i1 - 1, new["fch1"])
         for s in range(0, nsamp, chunk_samples):
             block = mm[s:s + chunk_samples]
             for _, _, f, i0, i1 in outs:
@@ -120,3 +128,5 @@ def extract_many(src: str, jobs: dict, chunk_samples: int = 1 << 14) -> None:
             f.close()
     for dst, tmp, _, _, _ in outs:
         os.replace(tmp, dst)
+    mb = sum(os.path.getsize(d) for d in jobs if os.path.exists(d)) / 1e6
+    log.info("slicing done in %.1f s (%.0f MB written)", time.monotonic() - t0, mb)
