@@ -13,6 +13,11 @@ file_glob  = "*.sf"
 [db]
 journal_mode = "DELETE"     # keep DELETE on NFS/Lustre; "WAL" only on a local disk
 timeout_sec  = 120
+spool        = true   # workers never write to SQLite; set false to go back to direct DB writes
+
+[logging]
+level = "INFO"       # "DEBUG" adds a line per subband file when slicing; `uwlsub -v ...` does it for one run
+file  = true  
 
 [scan]
 recursive          = true
@@ -42,6 +47,8 @@ flush_partial   = true      # also search a short final batch at the end of an o
 # converted file that no unfinished batch needs any more is then deleted (the shared
 # overlap file is kept for the next batch). The worker that finishes the last search does
 # this itself; `uwlsub watch` keeps releasing new batches.
+# With db.spool = true, closing batches and deleting converted files happens in `uwlsub watch`
+# (or any login-node command such as submit/status), not inside the workers.
 # ---------------------------------------------------------------------------
 [scheduling]
 max_active_batches = 1
