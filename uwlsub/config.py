@@ -75,6 +75,23 @@ DEFAULTS = {
         "level": "INFO",      # DEBUG adds per-output slicing details; `uwlsub -v ...` forces DEBUG
         "file": True,         # coordinator commands also append to <log_dir>/uwlsub.log
     },
+    "burstplot": {
+        "enabled": False,
+        "cand_glob": "{prefix}*.cands",   # candidate files of one search step, relative to the subband output dir
+        "cand_columns": [],               # e.g. ["snr", "time", "dm", "width"]; empty = read a '#' header line
+        "time_unit": "s",                 # unit of the "time" column: "s" or "ms" (seconds since the start of the batch)
+        "width_unit": "ms",               # unit of a plain "width" column: ms | s | samples | log2
+        "time_reference": "top",          # frequency the candidate time refers to: top | center | bottom of the subband
+        "snr_min": 8.0,                   # only plot candidates with at least this S/N ...
+        "max_per_candfile": 30,           # ... and at most this many (the brightest) per candidate file
+        "window_ms": 200.0,               # minimum width of the plotted time window (else 40 x burst width)
+        "search_ms": 100.0,               # +- window in which the burst peak is looked for around the candidate time
+        "nchan_sub": 64,                  # frequency bins in the subband panel
+        "nchan_full": 128,                # frequency bins in the full-band panel
+        "ntime": 256,                     # time bins across the window
+        "dpi": 90,
+        "fail_on_error": False,           # True: a failed plot fails the search task
+    },
     "retry": {"max_attempts": 3},
 }
 

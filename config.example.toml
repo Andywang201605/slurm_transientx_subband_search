@@ -225,5 +225,15 @@ cand_glob      = "{prefix}*.cands"
 fail_on_error  = true
 error_patterns = ["plotting disabled"]
 
+
+[burstplot]
+enabled          = true
+cand_columns     = ["snr", "time", "dm", "width"]   # check with: uwlsub cands FILE
+time_unit        = "s"        # seconds since the start of the batch's first file
+width_unit       = "ms"
+time_reference   = "top"      # which frequency of the subband the candidate time refers to: top | center | bottom
+snr_min          = 8.0
+max_per_candfile = 30         # brightest first; each plot takes a few seconds
+
 [retry]
 max_attempts = 3

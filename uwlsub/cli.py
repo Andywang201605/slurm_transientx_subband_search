@@ -148,6 +148,16 @@ def ingest(cfg, db) -> int:
     return n
 
 
+def cmd_cands(cfg, db, args):
+    """Show how a candidate file is parsed with the current [burstplot] settings (check this first)."""
+    from . import burstplot
+    cols = args.columns or cfg.d["burstplot"]["cand_columns"]
+    rows = burstplot.parse_candfile(args.file, cols)
+    print(f"{len(rows)} candidate(s); columns used: {cols or 'from header'}")
+    for r in rows[:args.n]:
+        print("  ", {k: (round(v, 6) if isinstance(v, float) else v) for k, v in r.items()})
+
+
 def cmd_ingest(cfg, db, args):
     pass        # main() has just ingested; this command exists to do only that
 
@@ -203,6 +213,12 @@ def main(argv=None):
     sub.add_parser("batches", help="list batches and their state [NOT TESTED]").set_defaults(f=cmd_batches)
 
     sub.add_parser("ingest", help="apply worker result files to the database").set_defaults(f=cmd_ingest)
+
+    p = sub.add_parser("cands", help="show how a .cands file is parsed (for [burstplot] cand_columns)")
+    p.add_argument("file")
+    p.add_argument("--columns", nargs="+", help="override column names, e.g. snr time dm width")
+    p.add_argument("-n", type=int, default=5, help="rows to show")
+    p.set_defaults(f=cmd_cands)
 
     p = sub.add_parser("worker", help="(internal) run one task from a Slurm array job")
     p.add_argument("--list", required=True)

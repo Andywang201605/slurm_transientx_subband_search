@@ -12,7 +12,7 @@ from pathlib import Path
 
 from . import batching
 from . import dm as dmmod
-from . import rfi, sigproc, subbands
+from . import burstplot, rfi, sigproc, subbands
 from .config import Config
 from .containers import wrap
 from .db import DB, now
@@ -93,7 +93,9 @@ def run_convert(cfg: Config, db: DB, task) -> str:
         nbad = rfi.compute_and_save(cfg, f, str(full))
         msg += f"; {nbad} RFI channels flagged"
         log.info("[%s] RFI: %d of %d channels flagged", tag, nbad, hdr["nchans"])
-    if not cfg.d["convert"]["keep_fullband"]:
+    # The full-band file is needed for the burst plots, so it is kept until the batch has finished
+    # (batching.finish_batches then deletes the whole per-file directory).
+    if not (cfg.d["convert"]["keep_fullband"] or cfg.d["burstplot"]["enabled"]):
         full.unlink()
     log.info("[%s] finished in %.0f s (%d subband files)", tag, time.monotonic() - t_start, len(ranges))
     return msg
@@ -163,6 +165,7 @@ def run_search(cfg: Config, db: DB, task) -> str:
     if zap_missing:
         log.warning("[%s] %d file(s) without usable RFI flags (not converted with zap enabled?)", tag, zap_missing)
     replotted, replot_fail = 0, []
+    plotted, plot_fail = 0, []
     if cfg.d["replot"]["enabled"]:       # start a fresh replot log for this task
         for old in (cfg.log_dir / "search").glob(f"{b['tag']}_{sb['name']}*_replot.log"):
             old.unlink(missing_ok=True)
@@ -197,12 +200,22 @@ def run_search(cfg: Config, db: DB, task) -> str:
             replotted += n
             replot_fail += bad
             log.info("[%s] replot: %d candidate file(s)%s", tag, n, f", {len(bad)} failed" if bad else "")
+        if cfg.d["burstplot"]["enabled"]:
+            n, bad = burstplot.plot_candfiles(cfg, files, b, sb, fils, outdir, prefix, kw,
+                                              f"step {k + 1}/{len(steps)}: DM {_g(st['dms'])} + {st['ndm']} x {_g(st['ddm'])}")
+            plotted += n
+            plot_fail += bad
+            log.info("[%s] burst plots: %d written%s", tag, n, f", {len(bad)} failed" if bad else "")
+    if plot_fail and cfg.d["burstplot"]["fail_on_error"]:
+        raise RuntimeError(f"{len(plot_fail)} burst plot(s) failed, first: {plot_fail[0]}")
     log.info("[%s] finished in %.0f s", tag, time.monotonic() - t_start)
     msg = f"{len(files)} files, {len(steps)} DM step(s), dm_max={_g(dmx)}; output in {outdir}"
     if zc["enabled"]:
         msg += f"; {len(zap_rng)} zap ranges"
         if zap_missing:
             msg += f" ({zap_missing} file(s) without usable RFI flags)"
+    if cfg.d["burstplot"]["enabled"]:
+        msg += f"; {plotted} burst plot(s)" + (f", {len(plot_fail)} FAILED" if plot_fail else "")
     if cfg.d["replot"]["enabled"]:
         msg += f"; replotted {replotted} candidate file(s)"
         if replot_fail:
