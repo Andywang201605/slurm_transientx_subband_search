@@ -77,13 +77,18 @@ DEFAULTS = {
     },
     "burstplot": {
         "enabled": False,
-        "cand_glob": "{prefix}*.cands",   # candidate files of one search step, relative to the subband output dir
-        "cand_columns": [],               # e.g. ["snr", "time", "dm", "width"]; empty = read a '#' header line
-        "time_unit": "s",                 # unit of the "time" column: "s" or "ms" (seconds since the start of the batch)
+        # replot_fil's output: only candidates that survived its cuts. Relative to the subband output dir.
+        "cand_glob": "{prefix}*_replot.cands",
+        # one name per column of that file; "-" = ignore.  Layout (tab-separated):
+        #   beam  cand#  MJD  DM  width[ms]  S/N  ?  ?  replot.png  ?  filterbank
+        "cand_columns": ["beam", "cand", "mjd", "dm", "width", "snr", "-", "-", "png", "-", "fil"],
+        "time_unit": "s",                 # only for a "time" column: "s" or "ms" since the start of the filterbank
         "width_unit": "ms",               # unit of a plain "width" column: ms | s | samples | log2
-        "time_reference": "top",          # frequency the candidate time refers to: top | center | bottom of the subband
-        "snr_min": 8.0,                   # only plot candidates with at least this S/N ...
-        "max_per_candfile": 30,           # ... and at most this many (the brightest) per candidate file
+        # frequency the candidate MJD refers to: "auto" (found from the burst itself and reported in the
+        # info panel) or top | center | bottom of the subband
+        "time_reference": "auto",
+        "snr_min": 0.0,                   # plot candidates with at least this S/N ...
+        "max_per_candfile": 0,            # ... and at most this many per candidate file (0 = all)
         "window_ms": 200.0,               # minimum width of the plotted time window (else 40 x burst width)
         "search_ms": 100.0,               # +- window in which the burst peak is looked for around the candidate time
         "nchan_sub": 64,                  # frequency bins in the subband panel

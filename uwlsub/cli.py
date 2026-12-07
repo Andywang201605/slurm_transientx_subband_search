@@ -154,6 +154,8 @@ def cmd_cands(cfg, db, args):
     cols = args.columns or cfg.d["burstplot"]["cand_columns"]
     rows = burstplot.parse_candfile(args.file, cols)
     print(f"{len(rows)} candidate(s); columns used: {cols or 'from header'}")
+    if rows and "mjd" in rows[0]:
+        print(f"   (candidate times are absolute MJDs; converted with the filterbank's tstart when plotting)")
     for r in rows[:args.n]:
         print("  ", {k: (round(v, 6) if isinstance(v, float) else v) for k, v in r.items()})
 

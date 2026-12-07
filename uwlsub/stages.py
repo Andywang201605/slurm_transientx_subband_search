@@ -104,7 +104,8 @@ def run_convert(cfg: Config, db: DB, task) -> str:
 def _replot(cfg: Config, kw: dict, outdir: Path, prefix: str) -> tuple[int, list[str]]:
     """Run replot_fil on every candidate file of this search step. Returns (n_candfiles, failures)."""
     rc = cfg.d["replot"]
-    cands = sorted(outdir.glob(rc["cand_glob"].format(**kw)))
+    cands = sorted(c for c in outdir.glob(rc["cand_glob"].format(**kw))
+                   if not c.name.endswith("_replot.cands"))      # never replot replot's own output (reruns)
     tool = "replot" if "replot" in cfg.d["containers"] else "transientx"   # [containers.replot] optional
     rlog = cfg.log_dir / "search" / f"{prefix}_replot.log"
     failures = []
@@ -173,6 +174,9 @@ def run_search(cfg: Config, db: DB, task) -> str:
     for k, st in enumerate(steps):
         suffix = f"_s{k}" if len(steps) > 1 else ""
         prefix = f"{b['tag']}_{sb['name']}{suffix}"
+        if cfg.d["replot"]["enabled"] or cfg.d["burstplot"]["enabled"]:    # outputs of an earlier run
+            for old in [*outdir.glob(f"{prefix}*_replot.cands"), *outdir.glob(f"{prefix}*_burst.png")]:
+                old.unlink(missing_ok=True)
         listfile = outdir / f"{prefix}.list"
         listfile.write_text("\n".join(map(str, fils)) + "\n")
         zapfile = outdir / f"{prefix}.zap"           # exactly what is passed to TransientX

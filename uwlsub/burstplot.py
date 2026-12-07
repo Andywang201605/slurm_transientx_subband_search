@@ -53,12 +53,15 @@ def _canon(tok: str) -> str:
     return "-"
 
 
-def parse_candfile(path, columns=None) -> list[dict]:
-    """Read a whitespace-separated candidate file.
+_NUMERIC = {"snr", "dm", "time", "sample", "mjd", "width", "width_ms", "width_s", "width_samples", "log2width"}
 
-    `columns`: names for the columns in order (use "-" to skip one). If empty, a '#' header line is
-    used. Names understood: snr, dm, time, sample, mjd, width (plus width_ms / width_s /
-    width_samples / log2width to state the unit explicitly).
+
+def parse_candfile(path, columns=None) -> list[dict]:
+    """Read a whitespace/tab-separated candidate file (e.g. TransientX `*_replot.cands`).
+
+    `columns`: one name per column, in order; "-" skips a column. Numeric names: snr, dm, mjd,
+    time, sample, width (+ width_ms | width_s | width_samples | log2width). Any other name keeps
+    the text (e.g. beam, cand, png, fil). With no `columns`, a '#' header line is used if present.
     """
     rows, header = [], None
     with open(path, errors="replace") as f:
@@ -71,25 +74,30 @@ def parse_candfile(path, columns=None) -> list[dict]:
                 if toks and not _isnum(toks[0]) and header is None:
                     header = [_canon(t) for t in toks]
                 continue
-            toks = s.split()
-            if all(_isnum(t) for t in toks):
-                rows.append([float(t) for t in toks])
+            rows.append(s.split())
     cols = list(columns) if columns else header
     if not cols:
         raise ValueError(f"{path}: cannot tell what the columns are - set [burstplot] cand_columns "
-                         f"(e.g. [\"snr\", \"time\", \"dm\", \"width\"]); see `uwlsub cands FILE`")
+                         f"(see `uwlsub cands FILE`)")
     out = []
-    for i, v in enumerate(rows):
+    for i, toks in enumerate(rows):
         d = {"index": i}
-        for name, val in zip(cols, v):
-            if name not in ("-", ""):
-                d[name] = val
+        for name, tok in zip(cols, toks):
+            if name in ("-", ""):
+                continue
+            if name in _NUMERIC:
+                try:
+                    d[name] = float(tok)
+                except ValueError:
+                    raise ValueError(f"{path}: line {i + 1}: column '{name}' is {tok!r}, not a number - "
+                                     f"check [burstplot] cand_columns against the file (`uwlsub cands FILE`)")
+            else:
+                d[name] = tok
         out.append(d)
     if out:
         miss = [k for k in ("snr", "dm") if k not in out[0]]
         if miss or not any(k in out[0] for k in ("time", "sample", "mjd")):
-            raise ValueError(f"{path}: columns {cols} lack snr/dm and/or a time column "
-                             f"(time | sample | mjd)")
+            raise ValueError(f"{path}: columns {cols} lack snr/dm and/or a time column (time | sample | mjd)")
     return out
 
 
@@ -173,11 +181,15 @@ def dedisperse(data, freqs, dm, tsamp, f_ref, s_start, nt, tsc, mask, edges, blo
     sub = data[::max(1, N // 4000)].astype(np.float32)
     med = np.median(sub, axis=0)
     mad = 1.4826 * np.median(np.abs(sub - med), axis=0)
+    # Quantised data (e.g. 2-bit: values 0..3) often has >50% of the samples on ONE level, which makes
+    # the MAD exactly 0. Use mean/std for such channels instead of dropping them.
+    ctr = np.where(mad > 0, med, sub.mean(axis=0))
+    scl = np.where(mad > 0, mad, sub.std(axis=0))
     shifts = np.rint(K_DM * dm * (freqs ** -2.0 - f_ref ** -2.0) / tsamp).astype(np.int64)
     gid = np.searchsorted(edges, np.arange(nch), side="right") - 1
     L = nt * tsc
     for c0 in range(0, nch, block):
-        use = [i for i in range(c0, min(nch, c0 + block)) if not mask[i] and mad[i] > 0]
+        use = [i for i in range(c0, min(nch, c0 + block)) if not mask[i] and scl[i] > 0]
         if not use:
             continue
         a = s_start + shifts[use]
@@ -185,7 +197,7 @@ def dedisperse(data, freqs, dm, tsamp, f_ref, s_start, nt, tsc, mask, edges, blo
         v0, v1 = max(lo, 0), min(hi, N)
         blk = np.zeros((len(use), hi - lo), np.float32)          # zeros outside the data
         if v1 > v0:
-            blk[:, v0 - lo:v1 - lo] = ((data[v0:v1][:, use].astype(np.float32) - med[use]) / mad[use]).T
+            blk[:, v0 - lo:v1 - lo] = ((data[v0:v1][:, use].astype(np.float32) - ctr[use]) / scl[use]).T
         for k, i in enumerate(use):
             seg = blk[k, a[k] - lo:a[k] - lo + L]
             if tsc > 1:
@@ -254,25 +266,37 @@ def plot_candidate(cfg, bc, files, sb, sub_set, full_set, cand, outpng, ctx):
     import matplotlib.pyplot as plt
 
     ts = sub_set.tsamp
-    t_c, width, snr, dm = cand_values(cand, bc, ts, float(files[0]["mjd_start"]))
+    mjd0 = float(sub_set.hdr["tstart"])               # time origin = start of the filterbank TransientX read
+    t_c, width, snr, dm = cand_values(cand, bc, ts, mjd0)
     fs_ = sub_set.freqs
     f_top, f_bot = float(fs_.max()), float(fs_.min())
-    f0 = {"top": f_top, "center": float(fs_.mean()), "bottom": f_bot}[bc["time_reference"]]
-    t_pred = t_c + K_DM * dm * (f_top ** -2.0 - f0 ** -2.0)          # arrival at the subband top
+    delay = K_DM * dm * (f_bot ** -2.0 - f_top ** -2.0)              # dispersion delay across the subband
+    ref = bc["time_reference"]
 
     # 1. locate the burst (dedispersed, boxcar-smoothed peak) in the subband data
     search = float(bc["search_ms"]) * 1e-3
-    ns = max(8, int(2 * search / ts))
-    delay = K_DM * dm * (f_bot ** -2.0 - f_top ** -2.0)
-    s_start = int(round((t_pred - search) / ts))
+    if ref == "auto":     # the candidate time may refer to any frequency of the subband: look at all of them
+        lo, hi = t_c - delay - search, t_c + search
+        t_pred = None
+    else:
+        f0 = {"top": f_top, "center": float(fs_.mean()), "bottom": f_bot}[ref]
+        t_pred = t_c + K_DM * dm * (f_top ** -2.0 - f0 ** -2.0)      # expected arrival at the subband top
+        lo, hi = t_pred - search, t_pred + search
+    ns = max(8, int((hi - lo) / ts))
+    s_start = int(round(lo / ts))
     data = sub_set.read(s_start, ns + int(np.ceil(delay / ts)) + 2)
     sub_mask = _channel_mask(cfg, files, fs_)
     prof = dedisperse(data, fs_, dm, ts, f_top, 0, ns, 1, sub_mask, np.array([0, sub_set.nch]))[:, 0]
+    if not np.isfinite(prof).any():
+        raise ValueError("no usable channels in the subband data around the candidate time "
+                         "(all masked or constant, or the time is outside the data)")
     w = max(1, int(round(width / ts)))
     sm = np.convolve(_robust_snr(prof), np.ones(w) / np.sqrt(w), mode="same")
     j = int(np.nanargmax(sm)) if np.isfinite(sm).any() else ns // 2
     t_pk = (s_start + j) * ts                                        # arrival time at the subband top
-    offset_ms = (t_pk - t_pred) * 1e3
+    offset_ms = (t_pk - t_pred) * 1e3 if t_pred is not None else float("nan")
+    inv = f_top ** -2.0 + (t_c - t_pk) / (K_DM * dm)                 # frequency the candidate time refers to
+    f_ref_inferred = inv ** -0.5 if inv > 0 else float("nan")
 
     span = max(float(bc["window_ms"]) * 1e-3, 40 * width)
     wf_s, g_s, tms, tsc_s = _panel(sub_set, sub_mask, dm, f_top, t_pk, span, bc, bc["nchan_sub"])
@@ -335,7 +359,7 @@ def plot_candidate(cfg, bc, files, sb, sub_set, full_set, cand, outpng, ctx):
         ax_p2.text(0.5, 0.5, "full-band data not available\n(file removed or burstplot not enabled\n"
                    "when this file was converted)", ha="center", va="center", transform=ax_p2.transAxes)
 
-    mjd = float(files[0]["mjd_start"]) + t_pk / 86400.0
+    mjd = mjd0 + t_pk / 86400.0
     utc = psrfits.mjd_to_datetime(mjd).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
     left = [
         ("Source", ctx["source"]), ("Batch", ctx["batch"]),
@@ -347,8 +371,9 @@ def plot_candidate(cfg, bc, files, sb, sub_set, full_set, cand, outpng, ctx):
         ("S/N (TransientX)", f"{snr:.1f}"), ("DM", f"{dm:.2f} pc cm$^{{-3}}$"),
         ("Width", f"{width * 1e3:.3f} ms"),
         ("Peak time", f"{utc} UTC  (MJD {mjd:.8f} at {f_top:.0f} MHz)"),
-        ("Offset from cand. time", f"{offset_ms:+.1f} ms  (time ref: {bc['time_reference']})"),
-        ("Dispersion delay", f"{K_DM * dm * (f_bot ** -2.0 - f_top ** -2.0) * 1e3:.0f} ms across subband"),
+        ("Candidate time refers to", f"~{f_ref_inferred:.0f} MHz (inferred from the burst peak)"
+         if t_pred is None else f"{ref} of subband; peak is {offset_ms:+.1f} ms from it (~{f_ref_inferred:.0f} MHz inferred)"),
+        ("Dispersion delay", f"{delay * 1e3:.0f} ms across subband"),
         ("RFI channels masked", f"{int(sub_mask.sum())}/{sub_set.nch} in subband"),
     ]
     for x, items in ((0.0, left), (0.42, right)):
@@ -359,7 +384,16 @@ def plot_candidate(cfg, bc, files, sb, sub_set, full_set, cand, outpng, ctx):
                  f"S/N {snr:.1f}  DM {dm:.1f}", fontsize=12, y=0.985)
     fig.savefig(outpng)
     plt.close(fig)
-    return offset_ms
+    return {"offset_ms": offset_ms, "f_ref_inferred": f_ref_inferred, "t_peak": t_pk, "snr": snr, "dm": dm}
+
+
+def _png_name(candfile: Path, cand: dict) -> str:
+    """Name after replot's own PNG (..._01_01_replot.png -> ..._01_01_burst.png) when the file lists it."""
+    p = cand.get("png")
+    if p and p.lower().endswith(".png"):
+        stem = Path(p).name[:-4]
+        return (stem[:-len("_replot")] if stem.endswith("_replot") else stem) + "_burst.png"
+    return f"{candfile.stem}_c{cand['index']:04d}_burst.png"
 
 
 # ---- all candidates of one search step -----------------------------------------------
@@ -384,11 +418,12 @@ def plot_candfiles(cfg, files, b, sb, sub_fils, outdir: Path, prefix: str, kw: d
             continue
         cands = [c for c in cands if c["snr"] >= bc["snr_min"]]
         cands.sort(key=lambda c: -c["snr"])
-        cands = cands[:int(bc["max_per_candfile"])]
+        if int(bc["max_per_candfile"]) > 0:
+            cands = cands[:int(bc["max_per_candfile"])]
         t0 = time.monotonic()
         ctx = {"source": b["source"], "batch": b["tag"], "candfile": cf.name, "dmstep": step_note}
         for c in cands:
-            png = cf.with_name(f"{cf.stem}_c{c['index']:04d}_burst.png")
+            png = cf.with_name(_png_name(cf, c))
             try:
                 plot_candidate(cfg, bc, files, sb, sub_set, full_set, c, png, ctx)
                 ok += 1

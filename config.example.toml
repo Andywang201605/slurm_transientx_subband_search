@@ -52,15 +52,15 @@ flush_partial   = true      # also search a short final batch at the end of an o
 # ---------------------------------------------------------------------------
 [scheduling]
 max_active_batches = 1
-cleanup_converted  = true
+cleanup_converted  = false
 
 # ---------------------------------------------------------------------------
 # DM trials - either explicit values ...
 # ---------------------------------------------------------------------------
 [dm]
-dms = 0.0        # first DM
-ddm = 0.5        # DM step
-ndm = 2000       # number of trials  (max DM = dms + ddm*ndm = 1000)
+dms = 650        # first DM
+ddm = 1        # DM step
+ndm = 100       # number of trials  (max DM = dms + ddm*ndm = 1000)
 # ... or a DDplan table (DDplan.py output rows: lowDM highDM dDM downsamp dsubDM #DMs ...;
 # a plain "lowDM highDM dDM [downsamp]" list also works). Each row becomes one TransientX
 # run per subband. The path may contain {subband} and {n} to use a different plan per subband:
@@ -110,13 +110,13 @@ max_array_size = 1000        # must be <= cluster MaxArraySize
 # mail_type = "FAIL"
 
 [slurm.convert]
-time        = "01:00:00" # for a 2 min UWL observation, it takes about 15-25 minutes
+time        = "00:40:00" # for a 2 min UWL observation, it takes about 15-25 minutes
 mem         = "48G"
 cpus        = 4
 array_limit = 200             # max simultaneously running array tasks
 
 [slurm.search]
-time        = "02:00:00"
+time        = "00:30:00"
 mem         = "32G"
 cpus        = 1
 array_limit = 200
@@ -146,7 +146,7 @@ args = ["-b", "8", "-threads", "{threads}", "-o", "{output}", "{inputs}"]
 #     Total per window with the list below: 205 subbands = 205 search tasks!
 # ---------------------------------------------------------------------------
 [subband_splits]
-n       = [52, 26, 13, 8, 4, 2, 1]
+n       = [26, 13, 8, 4]
 shifted = true
 # per-N extra search args (appended to [search].args; strings as keys):
 # [subband_splits.search_args]
@@ -175,7 +175,7 @@ shifted = true
 cmd  = "transientx_fil"
 args = ["-v", "-t", "{threads}", "-o", "{prefix}",
         "--dms", "{dms}", "--ddm", "{ddm}", "--ndm", "{ndm}", "--iqr", "--drop", 
-        "-z", "kadaneF", "8", "4", "zdot", {zap},"-f", "{inputs}"]
+        "-z", "kadaneF", "8", "4", "zdot", "{zap}" ,"-f", "{inputs}"]
 # all you can add ddplan to the above argument list
 
 
@@ -228,12 +228,11 @@ error_patterns = ["plotting disabled"]
 
 [burstplot]
 enabled          = true
-cand_columns     = ["snr", "time", "dm", "width"]   # check with: uwlsub cands FILE
 time_unit        = "s"        # seconds since the start of the batch's first file
 width_unit       = "ms"
 time_reference   = "top"      # which frequency of the subband the candidate time refers to: top | center | bottom
 snr_min          = 8.0
-max_per_candfile = 30         # brightest first; each plot takes a few seconds
+max_per_candfile = 0         # brightest first; each plot takes a few seconds
 
 [retry]
 max_attempts = 3
