@@ -1,6 +1,7 @@
 """Build and submit Slurm array jobs; reconcile DB state with sacct."""
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import time
@@ -81,6 +82,9 @@ def submit_stage(cfg: Config, db: DB, stage: str, max_tasks: int | None = None,
         ids = [r["id"] for r in part]
         lf = cfg.joblist_dir / f"{stage}_{stamp}_{k // chunk}.txt"
         lf.write_text("\n".join(map(str, ids)) + "\n")
+        spool = bool(cfg.d["db"]["spool"])
+        if spool and not dry_run:      # spec file next to the list: workers never open the database
+            lf.with_suffix(".json").write_text(json.dumps(db.task_specs(part)))
         script = render_script(cfg, stage, lf, len(ids))
         sp = lf.with_suffix(".sh")
         sp.write_text(script)
@@ -92,7 +96,7 @@ def submit_stage(cfg: Config, db: DB, stage: str, max_tasks: int | None = None,
         if out.returncode != 0:
             raise RuntimeError(f"sbatch failed: {out.stderr.strip()}")
         jobid = out.stdout.strip().split(";")[0]
-        db.mark_submitted((tid, f"{jobid}_{i}") for i, tid in enumerate(ids))
+        db.mark_submitted(((tid, f"{jobid}_{i}") for i, tid in enumerate(ids)), count_attempt=spool)
         print(f"[{stage}] submitted array job {jobid}: {len(ids)} tasks")
         total += len(ids)
     return total

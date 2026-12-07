@@ -1,6 +1,7 @@
 """What actually runs on the compute node for each task."""
 from __future__ import annotations
 
+import json
 import os
 import signal
 import socket
@@ -12,7 +13,7 @@ from . import dm as dmmod
 from . import rfi, sigproc, subbands
 from .config import Config
 from .containers import wrap
-from .db import DB
+from .db import DB, now
 
 
 class Terminated(Exception):
@@ -185,6 +186,45 @@ def run_search(cfg: Config, db: DB, task) -> str:
 
 
 RUNNERS = {"convert": run_convert, "search": run_search}
+
+
+class SpecDB:
+    """Read-only stand-in for DB inside a worker: serves the rows stored in the task's spec file."""
+
+    def __init__(self, spec: dict):
+        self.spec = spec
+
+    def get_file(self, fid):
+        return self.spec["file"]
+
+    def get_batch(self, bid):
+        return self.spec["batch"]
+
+    def batch_files(self, bid):
+        return self.spec["batch_files"]
+
+
+def execute_spool(cfg: Config, spec: dict) -> int:
+    """Run one task from its spec WITHOUT touching the database; leave a result file for ingest."""
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    task = spec["task"]
+    doc = {"task_id": task["id"], "host": socket.gethostname(), "started_at": now(),
+           "slurm_job_id": (f"{os.environ['SLURM_ARRAY_JOB_ID']}_{os.environ.get('SLURM_ARRAY_TASK_ID', 0)}"
+                            if os.environ.get("SLURM_ARRAY_JOB_ID") else None)}
+    rc = 0
+    try:
+        doc["message"] = RUNNERS[task["stage"]](cfg, SpecDB(spec), task)
+        doc["status"] = "done"
+    except BaseException as e:  # noqa: BLE001  (record SIGTERM etc. too)
+        doc["status"], doc["message"] = "failed", f"{type(e).__name__}: {e}"
+        rc = 1
+    doc["finished_at"] = now()
+    cfg.spool_dir.mkdir(parents=True, exist_ok=True)
+    tmp = cfg.spool_dir / f".{task['id']}.tmp"
+    tmp.write_text(json.dumps(doc))
+    os.replace(tmp, cfg.spool_dir / f"{task['id']}.json")     # atomic: ingest never sees half a file
+    print(f"task {task['id']} {doc['status']}: {doc['message']}")
+    return rc
 
 
 def execute_task(cfg: Config, db: DB, task_id: int) -> int:

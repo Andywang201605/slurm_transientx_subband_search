@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
 from pathlib import Path
@@ -75,6 +76,7 @@ def cmd_submit(cfg, db, args):
 def cmd_watch(cfg, db, args):
     """Loop: sync with slurm, retry failures, submit what became runnable."""
     while True:
+        ingest(cfg, db)
         slurm.sync(cfg, db)
         db.retry_failed(max_attempts=cfg.d["retry"]["max_attempts"])
         batching.finish_batches(cfg, db)
@@ -125,9 +127,25 @@ def cmd_sync(cfg, db, args):
 
 
 # ---- execution -------------------------------------------------------------
-def cmd_worker(cfg, db, args):
-    ids = [int(x) for x in Path(args.list).read_text().split()]
-    return stages.execute_task(cfg, db, ids[args.index])
+def cmd_worker(cfg, args):
+    """Runs on the compute node. With db.spool the database is never opened here."""
+    lf = Path(args.list)
+    spec_file = lf.with_suffix(".json")
+    if spec_file.exists():
+        return stages.execute_spool(cfg, json.loads(spec_file.read_text())[args.index])
+    ids = [int(x) for x in lf.read_text().split()]            # older jobs: write to the DB directly
+    return stages.execute_task(cfg, open_db(cfg), ids[args.index])
+
+
+def ingest(cfg, db) -> int:
+    n = db.ingest_results(cfg.spool_dir) if cfg.d["db"]["spool"] else 0
+    if n:
+        print(f"ingested {n} task result(s)")
+    return n
+
+
+def cmd_ingest(cfg, db, args):
+    pass        # main() has just ingested; this command exists to do only that
 
 
 def cmd_run(cfg, db, args):
@@ -179,6 +197,8 @@ def main(argv=None):
 
     sub.add_parser("batches", help="list batches and their state [NOT TESTED]").set_defaults(f=cmd_batches)
 
+    sub.add_parser("ingest", help="apply worker result files to the database").set_defaults(f=cmd_ingest)
+
     p = sub.add_parser("worker", help="(internal) run one task from a Slurm array job")
     p.add_argument("--list", required=True)
     p.add_argument("--index", type=int, required=True)
@@ -190,7 +210,10 @@ def main(argv=None):
 
     args = ap.parse_args(argv)
     cfg = Config.load(args.config)
+    if args.command == "worker":
+        return cmd_worker(cfg, args)
     db = open_db(cfg)
+    ingest(cfg, db)
     return args.f(cfg, db, args) or 0
 
 

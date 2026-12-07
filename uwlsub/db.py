@@ -11,6 +11,7 @@ Status: pending | submitted | running | done | failed | cleaned
 from __future__ import annotations
 
 import datetime as dt
+import json
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -189,11 +190,52 @@ class DB:
             q += f" LIMIT {int(limit)}"
         return self.con.execute(q).fetchall()
 
-    def mark_submitted(self, pairs):
+    def mark_submitted(self, pairs, count_attempt: bool = False):
+        """pairs: (task_id, slurm_job_id). In spool mode the attempt is counted here, because
+        workers no longer update the database themselves."""
+        inc = "attempts=attempts+1, " if count_attempt else ""
         with self.tx() as c:
             for tid, jid in pairs:
-                c.execute("UPDATE tasks SET status='submitted', slurm_job_id=?, submitted_at=?, "
+                c.execute(f"UPDATE tasks SET status='submitted', {inc}slurm_job_id=?, submitted_at=?, "
                           "message=NULL WHERE id=? AND status='pending'", (jid, now(), tid))
+
+    # ---- spool mode: workers get a spec file and leave a result file -----------------
+    def task_specs(self, rows) -> list[dict]:
+        """Everything a worker needs for each task, so it never has to open the database."""
+        out, cache = [], {}
+        for t in rows:
+            spec = {"task": dict(t)}
+            if t["stage"] == "convert":
+                spec["file"] = dict(self.get_file(t["file_id"]))
+            else:
+                bid = t["batch_id"]
+                if bid not in cache:
+                    cache[bid] = (dict(self.get_batch(bid)), [dict(f) for f in self.batch_files(bid)])
+                spec["batch"], spec["batch_files"] = cache[bid]
+            out.append(spec)
+        return out
+
+    def ingest_results(self, rdir) -> int:
+        """Apply result files written by workers; returns how many were applied."""
+        files = sorted(p for p in rdir.glob("*.json") if not p.name.startswith("."))
+        if not files:
+            return 0
+        applied = []
+        with self.tx() as c:
+            for p in files:
+                try:
+                    r = json.loads(p.read_text())
+                except (OSError, ValueError):
+                    continue
+                c.execute("UPDATE tasks SET status=?, message=?, host=?, "
+                          "slurm_job_id=COALESCE(?, slurm_job_id), started_at=?, finished_at=? "
+                          "WHERE id=? AND status IN ('submitted','running','failed')",
+                          (r["status"], str(r.get("message", ""))[:2000], r.get("host"), r.get("slurm_job_id"),
+                           r.get("started_at"), r.get("finished_at"), r["task_id"]))
+                applied.append(p)
+        for p in applied:
+            p.unlink(missing_ok=True)
+        return len(applied)
 
     def mark_running(self, tid, host, jobid=None):
         with self.tx() as c:

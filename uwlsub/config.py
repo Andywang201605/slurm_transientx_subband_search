@@ -18,6 +18,10 @@ DEFAULTS = {
         # WAL does NOT work reliably on NFS/Lustre; keep DELETE unless you know better.
         "journal_mode": "DELETE",
         "timeout_sec": 120,
+        # Workers never touch the database: they read a spec file written at submit time and write
+        # a small result file; the login-node commands (submit/watch/status/sync/...) ingest those.
+        # Needed on Lustre/NFS where concurrent SQLite writers give "disk I/O error".
+        "spool": True,
     },
     "scan": {
         "recursive": True,
@@ -128,6 +132,11 @@ class Config:
     def joblist_dir(self) -> Path:
         return self.workdir / "joblists"
 
+    @property
+    def spool_dir(self) -> Path:
+        """Where workers drop their per-task result files (db.spool = true)."""
+        return self.workdir / "spool" / "results"
+
     # ---- per-file / per-batch output locations ------------------------------
     def file_dir(self, f) -> Path:
         return self.converted_dir / f["source"] / f["utc_start"]
@@ -169,7 +178,8 @@ class Config:
     def ensure_dirs(self) -> None:
         """Create the directories we write to. Apptainer cannot bind a host path that
         does not exist, so this must happen before any container command is built."""
-        for d in (self.workdir, self.converted_dir, self.cand_dir, self.log_dir, self.joblist_dir):
+        for d in (self.workdir, self.converted_dir, self.cand_dir, self.log_dir, self.joblist_dir,
+                  self.spool_dir):
             d.mkdir(parents=True, exist_ok=True)
 
     def container_binds(self, tool: str) -> list[str]:
