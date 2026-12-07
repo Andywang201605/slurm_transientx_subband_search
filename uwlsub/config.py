@@ -45,6 +45,14 @@ DEFAULTS = {
         "cmd": "transientx_fil",
         "args": [],
     },
+        "replot": {
+        "enabled": False,
+        "cmd": "replot_fil",
+        "args": [],
+        "cand_glob": "{prefix}*.cands",     # candidate files of one search, relative to the output dir
+        "fail_on_error": True,
+        "error_patterns": ["plotting disabled"],   # text in the replot output that counts as failure
+    },
     "subband_splits": {"n": [], "shifted": True},
     "dm": {},
     "batching": {"files_per_batch": 4, "overlap_files": 1, "flush_partial": True},

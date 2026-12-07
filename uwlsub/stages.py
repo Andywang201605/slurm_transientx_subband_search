@@ -72,6 +72,31 @@ def run_convert(cfg: Config, db: DB, task) -> str:
     return f"{len(ranges)} subband files"
 
 
+def _replot(cfg: Config, kw: dict, outdir: Path, prefix: str) -> tuple[int, list[str]]:
+    """Run replot_fil on every candidate file of this search step. Returns (n_candfiles, failures)."""
+    rc = cfg.d["replot"]
+    cands = sorted(outdir.glob(rc["cand_glob"].format(**kw)))
+    tool = "replot" if "replot" in cfg.d["containers"] else "transientx"   # [containers.replot] optional
+    log = cfg.log_dir / "search" / f"{prefix}_replot.log"
+    failures = []
+    for c in cands:
+        cmd = wrap(cfg, tool, [rc["cmd"], *_expand(list(rc["args"]), candfile=str(c), **kw)])
+        start = log.stat().st_size if log.exists() else 0
+        try:
+            _run(cmd, log, outdir, append=True)
+            with open(log, errors="replace") as f:       # e.g. PGPLOT "plotting disabled" exits 0
+                f.seek(start)
+                new = f.read()
+            bad = [p for p in rc["error_patterns"] if p in new]
+            if bad:
+                raise RuntimeError(f"replot output contains {bad[0]!r}; see {log}")
+        except RuntimeError as e:
+            if rc["fail_on_error"]:
+                raise
+            failures.append(f"{c.name}: {e}")
+    return len(cands), failures
+
+
 # ---- stage: search (one batch x one subband) ---------------------------------
 def run_search(cfg: Config, db: DB, task) -> str:
     b = db.get_batch(task["batch_id"])
@@ -96,6 +121,11 @@ def run_search(cfg: Config, db: DB, task) -> str:
     if "n" in sb:   # per-N overrides: [subband_splits.search_args] "52" = [...]
         extra += cfg.d["subband_splits"].get("search_args", {}).get(str(sb["n"]), [])
 
+    replotted, replot_fail = 0, []
+    if cfg.d["replot"]["enabled"]:       # start a fresh replot log for this task
+        for old in (cfg.log_dir / "search").glob(f"{b['tag']}_{sb['name']}*_replot.log"):
+            old.unlink(missing_ok=True)
+
     for k, st in enumerate(steps):
         suffix = f"_s{k}" if len(steps) > 1 else ""
         prefix = f"{b['tag']}_{sb['name']}{suffix}"
@@ -110,7 +140,16 @@ def run_search(cfg: Config, db: DB, task) -> str:
                   t_total=f"{t_total:.3f}", t_overlap=f"{t_overlap:.3f}")
         cmd = wrap(cfg, "transientx", [scfg["cmd"], *_expand(list(scfg["args"]) + extra, **kw)])
         _run(cmd, cfg.log_dir / "search" / f"{prefix}.log", outdir)
-    return f"{len(files)} files, {len(steps)} DM step(s), dm_max={_g(dmx)}; output in {outdir}"
+        if cfg.d["replot"]["enabled"]:
+            n, bad = _replot(cfg, kw, outdir, prefix)
+            replotted += n
+            replot_fail += bad
+    msg = f"{len(files)} files, {len(steps)} DM step(s), dm_max={_g(dmx)}; output in {outdir}"
+    if cfg.d["replot"]["enabled"]:
+        msg += f"; replotted {replotted} candidate file(s)"
+        if replot_fail:
+            msg += f", {len(replot_fail)} FAILED: {replot_fail[0]}"
+    return msg
 
 
 RUNNERS = {"convert": run_convert, "search": run_search}
