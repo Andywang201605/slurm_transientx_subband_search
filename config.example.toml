@@ -103,17 +103,16 @@ max_array_size = 1000        # must be <= cluster MaxArraySize
 # mail_type = "FAIL"
 
 [slurm.convert]
-time        = "02:00:00"
+time        = "01:00:00" # for a 2 min UWL observation, it takes about 15-25 minutes
 mem         = "48G"
-cpus        = 8
-array_limit = 20             # max simultaneously running array tasks
+cpus        = 4
+array_limit = 200             # max simultaneously running array tasks
 
 [slurm.search]
-time        = "04:00:00"
+time        = "02:00:00"
 mem         = "32G"
-cpus        = 4
-# gres        = "gpu:1"
-array_limit = 20
+cpus        = 1
+array_limit = 200
 # extra_sbatch = ["--exclude=gpu-node01"]
 
 # ---------------------------------------------------------------------------
@@ -167,9 +166,33 @@ shifted = true
 # ---------------------------------------------------------------------------
 [search]
 cmd  = "transientx_fil"
-args = ["-v", "-t", "{threads}", "-o", "{outdir}/{prefix}", "-f", "{inputs}",
-        "--dms", "{dms}", "--ddm", "{ddm}", "--ndm", "{ndm}"]
+args = ["-v", "-t", "{threads}", "-o", "{prefix}",
+        "--dms", "{dms}", "--ddm", "{ddm}", "--ndm", "{ndm}", "--iqr", "--drop", 
+        "-z", "kadaneF", "8", "4", "zdot", "-f", "{inputs}"]
 # all you can add ddplan to the above argument list
+
+
+# ---------------------------------------------------------------------------
+# Replot: after TransientX finishes for a (batch, subband, DM step), run replot_fil once per
+# candidate file it wrote, on the same subband filterbanks. It runs inside the search job
+# (the .fil files are deleted when the batch ends), so the job keeps its GPU while replotting;
+# raise [slurm.search] time accordingly. Placeholders: everything from [search] plus
+#   {candfile}  the .cands file being replotted        {inputs} the batch's filterbanks
+# `cand_glob` is relative to the subband output directory. A non-zero exit, or any of
+# `error_patterns` in the output (PGPLOT prints "plotting disabled" yet exits 0), fails the task
+# if fail_on_error = true, so its batch stays unfinished and the .fil files are not deleted.
+# Uses [containers.transientx] unless you add a [containers.replot] section.
+# ---------------------------------------------------------------------------
+[replot]
+enabled = true
+cmd  = "replot_fil"
+args = ["-v", "-t", "{threads}", "--zapthre", "3.0", "--td", "1", "--fd", "1",
+        "--dmcutoff", "3", "--widthcutoff", "0.1", "--snrcutoff", "7", "--snrloss", "0.1",
+        "--zap", "--zdot", "--kadane", "8", "4", "7",
+        "--candfile", "{candfile}", "-f", "{inputs}"]
+cand_glob      = "{prefix}*.cands"
+fail_on_error  = true
+error_patterns = ["plotting disabled"]
 
 [retry]
 max_attempts = 3
