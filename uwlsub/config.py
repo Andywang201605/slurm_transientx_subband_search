@@ -45,7 +45,17 @@ DEFAULTS = {
         "cmd": "transientx_fil",
         "args": [],
     },
-        "replot": {
+    "zap": {
+        "enabled": False,
+        "nsigma": 5.0,        # MAD-based outlier threshold on per-channel mean and std
+        "window": 2,          # pad every flagged channel by this many channels each side
+        "dead_frac": 0.1,     # also flag channels with std < dead_frac * median std
+        "min_files": 1,       # zap a channel if flagged in >= this many files of the batch (1 = union)
+        "flag": "-z",         # TransientX option that takes the zap list
+        "as_single_arg": False,   # False: -z zap f1 f2 zap f3 f4 ...   True: -z "zap f1 f2 zap f3 f4 ..."
+        "ndigits": 3,
+    },
+    "replot": {
         "enabled": False,
         "cmd": "replot_fil",
         "args": [],

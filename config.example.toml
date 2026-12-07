@@ -168,9 +168,33 @@ shifted = true
 cmd  = "transientx_fil"
 args = ["-v", "-t", "{threads}", "-o", "{prefix}",
         "--dms", "{dms}", "--ddm", "{ddm}", "--ndm", "{ndm}", "--iqr", "--drop", 
-        "-z", "kadaneF", "8", "4", "zdot", "-f", "{inputs}"]
+        "-z", "kadaneF", "8", "4", "zdot", {zap},"-f", "{inputs}"]
 # all you can add ddplan to the above argument list
 
+
+# ---------------------------------------------------------------------------
+# RFI zapping. During convert, per-channel mean/std of the WHOLE-band filterbank are computed and
+# outlier channels flagged (MAD-based, `nsigma`; dead channels: std < dead_frac*median; each
+# flagged channel padded by `window` channels). Flags are saved in <workdir>/zap/<source>/<utc>.json
+# (they survive the deletion of converted files). At search time the flags of the batch's files are
+# combined (channel zapped if flagged in >= min_files files; 1 = union), clipped to the subband's
+# frequency range and passed to TransientX as   -z zap f1 f2 zap f3 f4 ...
+# Put "{zap_args}" in [search].args where the option belongs: it expands to  -z zap f1 f2 ...  as
+# separate arguments, or to nothing if no channel is flagged (no dangling -z). Alternatives:
+# "{zap}" (tokens only, no flag), "{zap_str}" (one string), {zapfile} (the list, saved per search).
+# In the log the long list is shown as "-z <N zap ranges, see FILE>"; the real command has all of it.
+# as_single_arg = true passes the list as ONE quoted argument:  -z "zap f1 f2 zap f3 f4".
+# Requires re-converting files that were converted before this was enabled.
+# ---------------------------------------------------------------------------
+[zap]
+enabled   = true
+nsigma    = 5.0
+window    = 2
+dead_frac = 0.1
+min_files = 1
+flag      = "-z"
+as_single_arg = false
+ndigits   = 3
 
 # ---------------------------------------------------------------------------
 # Replot: after TransientX finishes for a (batch, subband, DM step), run replot_fil once per

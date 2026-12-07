@@ -9,7 +9,7 @@ from pathlib import Path
 
 from . import batching
 from . import dm as dmmod
-from . import sigproc, subbands
+from . import rfi, sigproc, subbands
 from .config import Config
 from .containers import wrap
 from .db import DB
@@ -23,21 +23,27 @@ def _on_sigterm(signum, frame):
     raise Terminated("received SIGTERM (time limit / scancel?)")
 
 
-def _expand(args: list[str], **kw) -> list[str]:
-    """Format each arg with kw; an arg that is exactly '{inputs}' expands to a list of args."""
+def _expand(args: list[str], short: bool = False, **kw) -> list[str]:
+    """Format each arg with kw. Args that are exactly '{inputs}', '{zap}' or '{zap_args}' expand to
+    several arguments. short=True swaps the (long) zap list for a one-token summary, for logging."""
     out = []
     for a in args:
         if a == "{inputs}":
             out += list(kw["inputs"])
+        elif a == "{zap_args}":      # [flag, tokens...] or nothing when there is nothing to zap
+            out += list(kw["zap_args_short" if short else "zap_args"])
+        elif a == "{zap}":           # tokens only
+            out += list(kw["zap_short" if short else "zap"])
         else:
             out.append(a.format(**kw))
     return out
 
 
-def _run(cmd: list[str], log: Path, cwd: Path, append: bool = False):
+def _run(cmd: list[str], log: Path, cwd: Path, append: bool = False, show: list[str] | None = None):
+    """Run cmd, stdout+stderr -> log. `show` is what gets written on the log's '$' line."""
     log.parent.mkdir(parents=True, exist_ok=True)
     with open(log, "a" if append else "w") as f:
-        f.write("$ " + " ".join(cmd) + "\n\n")
+        f.write("$ " + " ".join(show or cmd) + "\n\n")
         f.flush()
         rc = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, cwd=cwd).returncode
     if rc != 0:
@@ -67,9 +73,13 @@ def run_convert(cfg: Config, db: DB, task) -> str:
     hdr, _, _ = sigproc.read_header(str(full))
     ranges = subbands.channel_ranges(cfg.subbands, hdr)
     sigproc.extract_many(str(full), {str(cfg.subband_fil(f, n)): r for n, r in ranges.items()})
+    msg = f"{len(ranges)} subband files"
+    if cfg.d["zap"]["enabled"]:          # RFI statistics of the whole-band file (before it is deleted)
+        nbad = rfi.compute_and_save(cfg, f, str(full))
+        msg += f"; {nbad} RFI channels flagged"
     if not cfg.d["convert"]["keep_fullband"]:
         full.unlink()
-    return f"{len(ranges)} subband files"
+    return msg
 
 
 def _replot(cfg: Config, kw: dict, outdir: Path, prefix: str) -> tuple[int, list[str]]:
@@ -81,9 +91,10 @@ def _replot(cfg: Config, kw: dict, outdir: Path, prefix: str) -> tuple[int, list
     failures = []
     for c in cands:
         cmd = wrap(cfg, tool, [rc["cmd"], *_expand(list(rc["args"]), candfile=str(c), **kw)])
+        show = wrap(cfg, tool, [rc["cmd"], *_expand(list(rc["args"]), short=True, candfile=str(c), **kw)])
         start = log.stat().st_size if log.exists() else 0
         try:
-            _run(cmd, log, outdir, append=True)
+            _run(cmd, log, outdir, append=True, show=show)
             with open(log, errors="replace") as f:       # e.g. PGPLOT "plotting disabled" exits 0
                 f.seek(start)
                 new = f.read()
@@ -121,6 +132,13 @@ def run_search(cfg: Config, db: DB, task) -> str:
     if "n" in sb:   # per-N overrides: [subband_splits.search_args] "52" = [...]
         extra += cfg.d["subband_splits"].get("search_args", {}).get(str(sb["n"]), [])
 
+    zc = cfg.d["zap"]
+    zap_rng, zap_missing = [], 0
+    if zc["enabled"]:
+        zap_rng, zap_missing = rfi.batch_zap(cfg, files, fa, fb, h["foff"])
+    ztok = rfi.tokens(zap_rng, zc["ndigits"])
+    zstr = " ".join(ztok)
+
     replotted, replot_fail = 0, []
     if cfg.d["replot"]["enabled"]:       # start a fresh replot log for this task
         for old in (cfg.log_dir / "search").glob(f"{b['tag']}_{sb['name']}*_replot.log"):
@@ -131,20 +149,34 @@ def run_search(cfg: Config, db: DB, task) -> str:
         prefix = f"{b['tag']}_{sb['name']}{suffix}"
         listfile = outdir / f"{prefix}.list"
         listfile.write_text("\n".join(map(str, fils)) + "\n")
-        kw = dict(inputs=[str(p) for p in fils], inputs_csv=",".join(map(str, fils)),
+        zapfile = outdir / f"{prefix}.zap"           # exactly what is passed to TransientX
+        zapfile.write_text(zstr + "\n")
+        note = f"<{len(zap_rng)} zap ranges, see {zapfile}>"
+        kw = dict(zap=[zstr] if (ztok and zc["as_single_arg"]) else ztok,
+                  zap_args=([] if not ztok else [zc["flag"], zstr] if zc["as_single_arg"] else [zc["flag"], *ztok]),
+                  zap_short=[note] if ztok else [],
+                  zap_args_short=[zc["flag"], note] if ztok else [],
+                  zap_str=zstr, zapfile=str(zapfile), nzap=len(zap_rng),
+                  inputs=[str(p) for p in fils], inputs_csv=",".join(map(str, fils)),
                   listfile=str(listfile), input=str(fils[0]), nfiles=len(fils),
                   outdir=str(outdir), prefix=prefix, tag=b["tag"], subband=sb["name"],
                   threads=cfg.stage_slurm("search").get("cpus", 1), nchans=h["nchans"],
                   fmin=min(fa, fb), fmax=max(fa, fb), dms=_g(st["dms"]), ddm=_g(st["ddm"]),
                   ndm=st["ndm"], downsamp=st["downsamp"], step=k, dm_max=_g(dmx),
                   t_total=f"{t_total:.3f}", t_overlap=f"{t_overlap:.3f}")
-        cmd = wrap(cfg, "transientx", [scfg["cmd"], *_expand(list(scfg["args"]) + extra, **kw)])
-        _run(cmd, cfg.log_dir / "search" / f"{prefix}.log", outdir)
+        sargs = list(scfg["args"]) + extra
+        cmd = wrap(cfg, "transientx", [scfg["cmd"], *_expand(sargs, **kw)])
+        show = wrap(cfg, "transientx", [scfg["cmd"], *_expand(sargs, short=True, **kw)])
+        _run(cmd, cfg.log_dir / "search" / f"{prefix}.log", outdir, show=show)
         if cfg.d["replot"]["enabled"]:
             n, bad = _replot(cfg, kw, outdir, prefix)
             replotted += n
             replot_fail += bad
     msg = f"{len(files)} files, {len(steps)} DM step(s), dm_max={_g(dmx)}; output in {outdir}"
+    if zc["enabled"]:
+        msg += f"; {len(zap_rng)} zap ranges"
+        if zap_missing:
+            msg += f" ({zap_missing} file(s) without usable RFI flags)"
     if cfg.d["replot"]["enabled"]:
         msg += f"; replotted {replotted} candidate file(s)"
         if replot_fail:
